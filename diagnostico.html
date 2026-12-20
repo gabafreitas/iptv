@@ -9,7 +9,7 @@ video{width:100%;max-height:30vh;background:#000;border-radius:10px}input{margin
 <body>
 <p><a href="index.html" style="color:var(--acc)">← Voltar ao app</a></p>
 <h1>Diagnóstico de compatibilidade</h1>
-<p class="muted">Rode isto no Safari <b>e</b> depois no app instalado na Tela de Início. Nada aqui é enviado a terceiros; a mídia de teste é do próprio app. Dados de assinatura digitados abaixo ficam só na memória desta página.</p>
+<p class="muted">Comece pelo <a href="#teste-2b" style="color:var(--acc)">teste 2b</a>. Ele usa um vídeo de exemplo e dispensa o login. Só a seção 3 consulta o provedor com os dados que você digitar.</p>
 
 <h2>1. Recursos do navegador</h2><table id="t1"></table>
 
@@ -19,6 +19,11 @@ video{width:100%;max-height:30vh;background:#000;border-radius:10px}input{margin
 <label class="chk"><input type="checkbox" id="mute"> Silenciar a escuta durante a gravação</label>
 <div class="row"><button class="pill primary" id="go">Executar teste de gravação</button></div>
 <video id="v" playsinline></video><pre id="log"></pre><video id="out" controls playsinline hidden></video>
+
+<h2 id="teste-2b">2b. Teste de gravação interna · 0.3.0</h2>
+<p class="muted small">Toque no botão e mantenha a tela aberta. O primeiro vídeo roda sem som. Quando a gravação de 8 segundos terminar, dê play no segundo vídeo. Confira se a imagem se move e se ouve um tom contínuo.</p>
+<div class="row"><button class="pill primary" id="go3">Testar motor interno e gravação por segmentos</button></div>
+<video id="v3" playsinline muted></video><pre id="log3" aria-live="polite"></pre><video id="out3" controls playsinline hidden></video>
 
 <h2>3. Sua assinatura (opcional)</h2>
 <p class="muted small">Verifica se o Safari consegue falar com o servidor: HTTPS/http, CORS, resposta. Não grava nem envia nada para fora.</p>

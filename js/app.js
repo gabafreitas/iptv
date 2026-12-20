@@ -4,8 +4,10 @@ import { Xtream, XtreamError, normalizeServer } from './xtream.js';
 import { Catalog } from './catalog.js';
 import { Player } from './player.js';
 import { Recorder, capabilities, recoverInterrupted } from './recorder.js';
+import { SegRecorder, recoverSegments } from './segrec.js';
+import { hasMse, nativeHls } from './engine.js';
 
-export const VERSION = '0.2.0';
+export const VERSION = '0.3.0';
 const PAGE = 100;
 const dev = new URLSearchParams(location.search).has('dev'); // só testes em desktop: aceita WebM
 const S = { tab: 'live', q: '', cat: '', shown: 0, rows: [], acct: null, proxy: null, xt: null, refreshing: false, lastRec: null };
@@ -22,12 +24,20 @@ const STATUS = { connecting: 'Conectando…', loading: 'Carregando…', playing:
 const player = new Player(video, (st, msg) => {
   status.className = st === 'error' ? 'err' : '';
   vlcButton.hidden = st !== 'error';
-  status.textContent = st === 'error' ? 'O vídeo não abriu neste navegador. Tente abrir no VLC.' : STATUS[st] ?? '';
+  status.textContent = st === 'error' ? (msg || 'O vídeo não abriu.') + ' (Alternativa: abrir no VLC.)' : STATUS[st] ?? '';
   if (st === 'error' && recorder.active) recorder.stop();
 });
 
 /* ---------- Gravação ---------- */
-const recorder = new Recorder(video, (st, info) => renderRec(st, info), { allowWebm: dev });
+// Dois gravadores: (1) SegRecorder = remux dos segmentos que o player MSE já recebeu (principal);
+// (2) Recorder = captureStream+MediaRecorder (só para arquivos progressivos/nativos, se o navegador permitir).
+const segRec = new SegRecorder(video, (st, info) => renderRec(st, info));
+const capRec = new Recorder(video, (st, info) => renderRec(st, info), { allowWebm: dev });
+let curRec = capRec;
+const recorder = {
+  get state() { return curRec.state; }, get active() { return segRec.active || capRec.active; }, get mr() { return curRec.mr; },
+  start(t) { curRec = player.isMse ? segRec : capRec; return curRec.start(t); }, stop() { return curRec.stop(); },
+};
 const recBtn = $('#btnRec'), recInfo = $('#recInfo');
 function renderRec(st, i = {}) {
   recBtn.classList.toggle('rec', st === 'recording');
@@ -41,6 +51,7 @@ function renderRec(st, i = {}) {
   else if (st === 'error') recInfo.append(el('div', { class: 'msg bad' }, '✖ ' + i.message));
   else if (st === 'saved') {
     S.lastRec = i.record;
+    if (i.note) recInfo.append(el('div', { class: 'muted small' }, i.note));
     recInfo.append(el('div', { class: 'msg ok' }, `✔ Salvo no app: ${i.name} (${fmtBytes(i.size)}). Ainda não está em Arquivos/Fotos.`),
       el('div', { class: 'row' }, el('button', { class: 'pill primary', onclick: () => exportRec(i.record) }, 'Salvar/Compartilhar…'), el('button', { class: 'pill', onclick: () => openRecs(i.record.id) }, 'Abrir')));
   }
@@ -48,7 +59,7 @@ function renderRec(st, i = {}) {
 recBtn.addEventListener('click', async () => {
   if (recorder.state === 'recording') return recorder.stop();
   if (!player.item) return renderRec('error', { message: 'Toque em um canal ou filme antes de gravar.' });
-  if (!player.started) return renderRec('error', { message: 'Aguarde o vídeo começar a reproduzir.' });
+  if (!player.started || player.failed || video.paused) return renderRec('error', { message: 'Aguarde o vídeo começar a reproduzir.' });
   recorder.start(titleFor(player.item));
 });
 const titleFor = it => it.title || it.n;
@@ -140,16 +151,18 @@ async function play(item, mode = playerChoice.value) {
   $('#stage').hidden = false;
   $('#nowTitle').textContent = titleFor(item);
   S.current = item;
-  const ext = item.t === 'live' ? (S.liveExt || 'm3u8') : item.x;
-  video.crossOrigin = ($('#oCors').checked || S.proxy) ? 'anonymous' : null; // captureStream só é útil com mídia 'CORS-same'
-  await player.load(item, S.xt.mediaUrl(item, ext));
+  const ext = item.x;
+  const mse = item.t === 'live' && $('#oEngine').value !== 'native' && hasMse();
+  video.crossOrigin = (!mse && ($('#oCors').checked || S.proxy)) ? 'anonymous' : null; // MSE não precisa; captureStream/nativo sim
+  segRec.reset();
+  await player.load(item, S.xt.mediaUrl(item, item.t === 'live' ? $('#oLiveFmt').value : ext), { engine: $('#oEngine').value, live: $('#oLiveFmt').value });
   keepAwake();
 }
 let wl; async function keepAwake() { try { wl = await navigator.wakeLock?.request('screen'); } catch { } }
 async function stopAll() {
   $('#vlcHint')?.remove();
   if (recorder.active) await recorder.stop();
-  player.stop(); setFs(false); $('#stage').hidden = true; try { await wl?.release(); } catch { }
+  player.stop(); segRec.reset(); setFs(false); $('#stage').hidden = true; try { await wl?.release(); } catch { }
 }
 
 /* Áudio liga/desliga: só o que você ouve. (Se a gravação continua com áudio nesse estado é um teste pendente no iPhone.) */
@@ -203,7 +216,7 @@ document.addEventListener('visibilitychange', async () => {
     try { if (video.requestPictureInPicture) await video.requestPictureInPicture(); } catch { /* sem gesto: esperado em muitos casos */ }
   }
   if (document.visibilityState === 'visible') {
-    if (recorder.state === 'recording' && recorder.mr?.state !== 'recording') recorder.stop();
+    if (curRec === capRec && capRec.state === 'recording' && capRec.mr?.state !== 'recording') capRec.stop();
     if (player.playing) keepAwake();
   }
 });
@@ -290,7 +303,7 @@ const dlgAcct = $('#dlgAccount'), aMsg = $('#acctMsg');
 const errText = e => e instanceof XtreamError ? e.message : (e.message || 'Erro inesperado.');
 function openAccount(note) {
   $('#fServer').value = S.acct?.server || ''; $('#fUser').value = S.acct?.user || ''; $('#fPass').value = S.acct?.pass || '';
-  $('#fRemember').checked = !!S.remember; $('#fProxy').value = S.proxy?.url || ''; $('#fProxyTok').value = S.proxy?.token || '';
+  $('#fRemember').checked = !!S.remember; $('#fProxy').value = S.proxy?.url || ''; $('#fProxyTok').value = S.proxy?.token || ''; $('#fProxyApi').checked = !!S.proxy?.api;
   aMsg.className = 'msg'; aMsg.textContent = note || ''; dlgAcct.showModal();
 }
 function buildXt() { S.xt = S.acct ? new Xtream(S.acct, S.proxy) : null; }
@@ -299,13 +312,13 @@ $('#acctSave').onclick = async () => {
   try {
     const acct = { server: normalizeServer($('#fServer').value), user: $('#fUser').value.trim(), pass: $('#fPass').value };
     if (!acct.user || !acct.pass) throw new XtreamError('config', 'Informe usuário e senha.');
-    const proxy = $('#fProxy').value.trim() ? { url: $('#fProxy').value.trim(), token: $('#fProxyTok').value } : null;
+    const proxy = $('#fProxy').value.trim() ? { url: $('#fProxy').value.trim(), token: $('#fProxyTok').value, api: $('#fProxyApi').checked } : null;
     if (proxy) { try { new URL(proxy.url); } catch { throw new XtreamError('config', 'Endereço do proxy inválido.'); } }
     const xt = new Xtream(acct, proxy); const info = await xt.authenticate();
     S.acct = acct; S.proxy = proxy; S.xt = xt; S.remember = $('#fRemember').checked;
-    S.liveExt = info.formats.includes('m3u8') || !info.formats.length ? 'm3u8' : info.formats[0];
+    S.formats = info.formats;
     if (S.remember) { await store.kv.set('acct', acct); } else { await store.kv.del('acct'); }
-    await store.kv.set('proxy', proxy); await store.kv.set('remember', S.remember);
+    await store.kv.set('proxy', S.remember ? proxy : null); await store.kv.set('remember', S.remember);
     aMsg.className = 'msg ok'; aMsg.textContent = '✔ Conectado.' + (info.maxConn ? ` Conexões simultâneas permitidas: ${info.maxConn}.` : '') + ' Atualizando catálogo…';
     setTimeout(() => { dlgAcct.close(); }, 700); refresh();
   } catch (e) { aMsg.className = 'msg bad'; aMsg.textContent = '✖ ' + errText(e); }
@@ -364,6 +377,12 @@ $('#mLast').onclick = async () => {
   if (!all.length) { $('#settingsMsg').className = 'msg bad'; $('#settingsMsg').textContent = 'Ainda não há gravações guardadas.'; return; }
   dlgSet.close(); openRecs(all[0].id);
 };
+$('#mTest').onclick = () => {
+  if (recorder.active) { $('#settingsMsg').textContent = 'Finalize a gravação antes de testar.'; return; }
+  location.assign('diagnostico.html#teste-2b');
+};
+$('#oEngine').onchange = e => store.kv.set('engine', e.target.value);
+$('#oLiveFmt').onchange = e => store.kv.set('liveFmt', e.target.value);
 $('#oCors').onchange = e => store.kv.set('cors', e.target.checked);
 $('#oNative').onchange = e => store.kv.set('nativeFs', e.target.checked);
 $('#mAbout').onclick = () => { dlgSet.close(); renderAbout(); $('#dlgAbout').showModal(); };
@@ -372,12 +391,14 @@ function renderAbout() {
   const c = capabilities(dev);
   const v = (b, y = 'Disponível', n = 'Indisponível') => b ? '✔ ' + y : '✖ ' + n;
   const rows = [
+    ['Motor interno (MSE/ManagedMediaSource)', v(hasMse(), globalThis.ManagedMediaSource ? 'ManagedMediaSource' : 'MediaSource')],
+    ['Gravação a partir dos segmentos (principal)', v(hasMse(), 'disponível quando o motor interno está ativo')],
     ['HLS nativo (.m3u8)', v(video.canPlayType('application/vnd.apple.mpegurl'), 'Sim, neste navegador')],
     ['PiP do sistema', v(pipOk())],
     ['Tela cheia nativa do vídeo', v(!!video.webkitEnterFullscreen || document.fullscreenEnabled)],
     ['Capturar vídeo+áudio do player (captureStream)', v(c.captureStream)],
     ['MediaRecorder gravando MP4 (H.264/AAC)', v(!!c.mp4, c.mp4 || '')],
-    ['Gravação possível neste aparelho', c.ok ? '✔ Candidata — confirme com o Diagnóstico e o roteiro' : '✖ Não: o botão Gravar vai recusar com explicação'],
+    ['Gravação por captureStream (arquivos progressivos)', c.ok ? '✔ Candidata — confirme no Diagnóstico' : '✖ Indisponível'],
     ['Modo instalado (Tela de Início)', navigator.standalone || matchMedia('(display-mode: standalone)').matches ? 'Sim' : 'Não (aberto no Safari)'],
     ['Armazenamento persistente', 'Pedido: ' + (S.persisted ? 'concedido' : 'não concedido — o iOS pode limpar dados')],
   ];
@@ -413,11 +434,12 @@ function setupSW() {
   S.remember = !!await store.kv.get('remember'); S.acct = S.remember ? await store.kv.get('acct') : null; S.proxy = await store.kv.get('proxy');
   $('#oNative').checked = !!await store.kv.get('nativeFs');
   $('#oCors').checked = !!await store.kv.get('cors');
+  $('#oEngine').value = (await store.kv.get('engine')) || 'auto'; $('#oLiveFmt').value = (await store.kv.get('liveFmt')) || 'm3u8';
   buildXt();
   S.persisted = await navigator.storage?.persist?.().catch(() => false);
   await cat.load().catch(() => { });
   renderCats(); runQuery();
-  const rec = await recoverInterrupted().catch(() => []);
+  const rec = [...await recoverInterrupted().catch(() => []), ...await recoverSegments().catch(() => [])];
   if (rec.length) banner('Gravação interrompida recuperada: ' + rec.join(', ') + ' (veja Minhas gravações).');
   if (dev && ['localhost', '127.0.0.1'].includes(location.hostname)) window.__iptv = { S, cat, player, recorder, play, refresh };
 })();

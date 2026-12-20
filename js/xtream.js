@@ -16,10 +16,11 @@ export function normalizeServer(raw) {
 
 export class Xtream {
   // acct: {server, user, pass}; proxy: {url, token} | null
-  constructor(acct, proxy) { this.a = { ...acct, server: normalizeServer(acct.server) }; this.proxy = proxy?.url ? { url: proxy.url.replace(/\/+$/, ''), token: proxy.token } : null; }
+  constructor(acct, proxy) { this.a = { ...acct, server: normalizeServer(acct.server) }; this.proxy = proxy?.url ? { url: proxy.url.replace(/\/+$/, ''), token: proxy.token, api: !!proxy.api } : null; }
+  get _viaProxyApi() { return !!(this.proxy && this.proxy.api); }
 
   // Monta a URL de rede. Com proxy, a URL real vai codificada e a credencial do APP (não da IPTV) vai em cabeçalho.
-  _net(url) { return this.proxy ? `${this.proxy.url}/api?u=${b64url(url)}` : url; }
+  _net(url) { return this._viaProxyApi ? `${this.proxy.url}/api?u=${b64url(url)}` : url; }
   apiUrl(action, extra = {}) {
     const q = new URLSearchParams({ username: this.a.user, password: this.a.pass });
     if (action) q.set('action', action);
@@ -28,15 +29,15 @@ export class Xtream {
   }
   async call(action, extra, signal) {
     const url = this.apiUrl(action, extra);
-    if (!this.proxy && location.protocol === 'https:' && url.startsWith('http:'))
+    if (!this._viaProxyApi && location.protocol === 'https:' && url.startsWith('http:'))
       throw new XtreamError('mixed', 'O servidor usa http://, e o app roda em https://. O Safari bloqueia essa consulta (conteúdo misto). Use o proxy opcional ou um servidor com https.');
     let r;
     try {
-      r = await fetch(this._net(url), { signal, credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer', headers: this.proxy ? { 'X-App-Token': this.proxy.token || '' } : undefined });
+      r = await fetch(this._net(url), { signal, credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer', headers: this._viaProxyApi ? { 'X-App-Token': this.proxy.token || '' } : undefined });
     } catch (e) {
       if (e.name === 'AbortError') throw e;
       // fetch não distingue DNS/CORS/TLS/rede por segurança; orientamos pelos sinais disponíveis.
-      throw new XtreamError('network', this.proxy
+      throw new XtreamError('network', this._viaProxyApi
         ? 'Não consegui falar com o proxy ou com o servidor. Verifique internet, endereço do proxy e do servidor.'
         : 'Falha de rede, DNS, certificado ou CORS (o navegador não informa qual). Se o servidor está correto, provavelmente ele não permite acesso por navegador (CORS). Rode o Diagnóstico.');
     }
