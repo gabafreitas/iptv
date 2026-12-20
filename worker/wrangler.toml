@@ -1,0 +1,7 @@
+name = "iptv-pessoal-proxy"
+main = "proxy.js"
+compatibility_date = "2025-01-01"
+# Defina os segredos pelo painel (Settings > Variables and Secrets), NUNCA neste arquivo:
+#   APP_TOKEN      = uma senha longa e aleatória só sua
+#   ALLOWED_HOSTS  = servidor.example   (host[:porta] do seu provedor, separados por vírgula)
+#   ALLOWED_ORIGIN = https://SEU-USUARIO.github.io   (opcional, restringe CORS ao seu app)
