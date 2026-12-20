@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Diagnóstico — IPTV Pessoal</title><meta name="color-scheme" content="dark"><meta name="referrer" content="no-referrer">
+<link rel="stylesheet" href="css/app.css">
+<style>body{padding:calc(12px + env(safe-area-inset-top)) 14px 40px;overflow:auto;height:auto}
+h2{margin:22px 0 6px}table{width:100%;border-collapse:collapse;font-size:14px}td,th{border-bottom:1px solid #2b3856;padding:6px 4px;text-align:left;vertical-align:top}
+.ok{color:#2ec4b6}.no{color:#ff9aa9}.pend{color:#ffd166}pre{white-space:pre-wrap;font-size:12px;color:#8e9bb5}
+video{width:100%;max-height:30vh;background:#000;border-radius:10px}input{margin:4px 0}</style></head>
+<body>
+<p><a href="index.html" style="color:var(--acc)">← Voltar ao app</a></p>
+<h1>Diagnóstico de compatibilidade</h1>
+<p class="muted">Rode isto no Safari <b>e</b> depois no app instalado na Tela de Início. Nada aqui é enviado a terceiros; a mídia de teste é do próprio app. Dados de assinatura digitados abaixo ficam só na memória desta página.</p>
+
+<h2>1. Recursos do navegador</h2><table id="t1"></table>
+
+<h2>2. Teste de gravação com mídia sintética</h2>
+<p class="muted small">Toca um vídeo de teste (contador + tom agudo), grava 6 s do player e verifica o MP4. Use <b>sem</b> mudo e depois <b>com</b> mudo. Ao final, ouça/veja a gravação: deve ter o contador contínuo e o tom.</p>
+<select id="src"><option value="media/sintetico.mp4">MP4 sintético</option><option value="media/hls/teste.m3u8">HLS sintético (.m3u8)</option></select>
+<label class="chk"><input type="checkbox" id="mute"> Silenciar a escuta durante a gravação</label>
+<div class="row"><button class="pill primary" id="go">Executar teste de gravação</button></div>
+<video id="v" playsinline></video><pre id="log"></pre><video id="out" controls playsinline hidden></video>
+
+<h2>3. Sua assinatura (opcional)</h2>
+<p class="muted small">Verifica se o Safari consegue falar com o servidor: HTTPS/http, CORS, resposta. Não grava nem envia nada para fora.</p>
+<input id="s" placeholder="https://servidor.example" autocapitalize="off"><input id="u" placeholder="usuário" autocapitalize="off"><input id="p" type="password" placeholder="senha">
+<input id="sid" placeholder="ID de um canal (opcional, para testar o vídeo)" inputmode="numeric">
+<div class="row"><button class="pill primary" id="go2">Testar servidor</button></div><pre id="log2"></pre>
+<script type="module" src="js/diag.js"></script></body></html>

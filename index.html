@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>IPTV Pessoal</title>
+<meta name="theme-color" content="#0b1020">
+<meta name="color-scheme" content="dark">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="IPTV Pessoal">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="referrer" content="no-referrer">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" type="image/png" sizes="32x32" href="icons/favicon-32.png">
+<link rel="icon" type="image/png" sizes="48x48" href="icons/favicon-48.png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+<div id="app">
+  <header id="top">
+    <img src="icons/logo.png" alt="" width="34" height="34">
+    <h1>IPTV Pessoal</h1>
+    <button id="btnSettings" class="icon" aria-label="Ajustes">⚙</button>
+  </header>
+
+  <section id="stage" hidden>
+    <div id="videoWrap">
+      <video id="video" playsinline webkit-playsinline autopictureinpicture preload="auto"></video>
+      <div id="overlay">
+        <div id="nowTitle"></div>
+        <div id="status" role="status" aria-live="polite"></div>
+      </div>
+    </div>
+    <div id="bar">
+      <button id="btnRec" class="pill">⏺ Gravar</button>
+      <button id="btnFs" class="pill">⤢ Tela cheia</button>
+      <button id="btnAudio" class="pill" aria-pressed="false">🔊 Áudio ligado</button>
+      <button id="btnPip" class="pill" hidden>▣ PiP</button>
+    </div>
+    <div id="recInfo" hidden></div>
+  </section>
+
+  <div id="tools">
+    <input id="q" type="search" placeholder="Buscar por nome ou categoria" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Buscar">
+    <select id="catSel" aria-label="Categoria"></select>
+  </div>
+  <div id="banner" hidden></div>
+  <main id="list" aria-live="polite"></main>
+
+  <nav id="tabs">
+    <button data-tab="live" class="on">📺<span>TV ao vivo</span></button>
+    <button data-tab="vod">🎬<span>Filmes</span></button>
+    <button data-tab="series">🎞<span>Séries</span></button>
+    <button data-tab="fav">★<span>Favoritos</span></button>
+  </nav>
+</div>
+
+<dialog id="dlgAccount">
+  <form method="dialog" id="formAccount" autocomplete="off">
+    <h2>Dados da assinatura</h2>
+    <p class="muted">Exemplo de servidor: <code>https://servidor.example</code></p>
+    <label>Servidor<input id="fServer" inputmode="url" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="https://servidor.example"></label>
+    <label>Usuário<input id="fUser" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+    <label>Senha<input id="fPass" type="password" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+    <label class="chk"><input id="fRemember" type="checkbox"> Lembrar neste aparelho</label>
+    <p class="muted small">Se marcado, servidor, usuário e senha ficam guardados no armazenamento do Safari deste aparelho, <b>sem criptografia de cofre</b> (não é Keychain/Keystore) e o iOS pode apagá-los. Se desmarcado, ficam só na memória e serão pedidos de novo ao reabrir.</p>
+    <details><summary>Proxy opcional (avançado)</summary>
+      <p class="muted small">Só necessário se o servidor não permitir acesso por navegador (CORS) ou usar http://. Veja o guia. Seu proxy vê suas credenciais IPTV em trânsito.</p>
+      <label>Endereço do proxy<input id="fProxy" inputmode="url" autocapitalize="off" placeholder="https://meu-proxy.exemplo.workers.dev"></label>
+      <label>Senha do proxy<input id="fProxyTok" type="password" autocapitalize="off"></label>
+    </details>
+    <div id="acctMsg" role="alert" class="msg"></div>
+    <div class="row">
+      <button id="acctSave" class="pill primary" type="button">Salvar e conectar</button>
+      <button id="acctForget" class="pill danger" type="button">Remover dados salvos</button>
+      <button class="pill" value="cancel">Fechar</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="dlgSettings">
+  <h2>Ajustes</h2>
+  <div class="menu">
+    <button id="mAccount">Dados da assinatura</button>
+    <button id="mRefresh">Atualizar catálogo</button>
+    <button id="mReconnect">Reconectar vídeo</button>
+    <button id="mStop">Encerrar reprodução</button>
+    <button id="mRecs">Minhas gravações</button>
+    <button id="mLast">Abrir última gravação</button>
+    <label class="chk"><input id="oNative" type="checkbox"> Tela cheia nativa do iOS (controles do sistema)</label>
+    <label class="chk"><input id="oCors" type="checkbox"> Pedir mídia com CORS (necessário para gravar; o servidor/proxy precisa permitir)</label>
+    <button id="mAbout">Sobre / versão e limitações</button>
+  </div>
+  <div id="settingsMsg" class="msg"></div>
+  <div class="row"><button class="pill" id="closeSettings">Fechar</button></div>
+</dialog>
+
+<dialog id="dlgRecs">
+  <h2>Minhas gravações</h2>
+  <p class="muted small" id="recsSpace"></p>
+  <div id="recsList"></div>
+  <video id="recPlayer" controls playsinline hidden></video>
+  <div class="row"><button class="pill" id="closeRecs">Fechar</button></div>
+</dialog>
+
+<dialog id="dlgSeries">
+  <div class="row between"><h2 id="serTitle"></h2><button class="pill" id="closeSeries">← Voltar</button></div>
+  <p id="serPlot" class="muted small"></p>
+  <select id="serSeason" aria-label="Temporada"></select>
+  <div id="serEps"></div>
+  <div id="serMsg" class="msg"></div>
+</dialog>
+
+<dialog id="dlgAbout"><div id="aboutBody"></div><div class="row"><button class="pill" id="closeAbout">Fechar</button></div></dialog>
+
+<script type="module" src="js/app.js"></script>
+</body>
+</html>
