@@ -1,0 +1,350 @@
+import { $, el, norm, fmtDur, fmtBytes } from './util.js';
+import * as store from './store.js';
+import { Xtream, XtreamError, normalizeServer } from './xtream.js';
+import { Catalog } from './catalog.js';
+import { Player } from './player.js';
+import { Recorder, capabilities, recoverInterrupted } from './recorder.js';
+
+export const VERSION = '0.1.0';
+const PAGE = 100;
+const dev = new URLSearchParams(location.search).has('dev'); // só testes em desktop: aceita WebM
+const S = { tab: 'live', q: '', cat: '', shown: 0, rows: [], acct: null, proxy: null, xt: null, refreshing: false, lastRec: null };
+const cat = new Catalog();
+const video = $('#video');
+const status = $('#status');
+
+/* ---------- Mensagens e estado do player ---------- */
+const STATUS = { connecting: 'Conectando…', loading: 'Carregando…', playing: '', reconnecting: 'Reconectando…', stopped: '', 'needs-tap': 'Toque no vídeo para iniciar' };
+const player = new Player(video, (st, msg) => {
+  status.className = st === 'error' ? 'err' : '';
+  status.textContent = st === 'error' ? msg : STATUS[st] ?? '';
+  if (st === 'error' && recorder.active) recorder.stop();
+});
+
+/* ---------- Gravação ---------- */
+const recorder = new Recorder(video, (st, info) => renderRec(st, info), { allowWebm: dev });
+const recBtn = $('#btnRec'), recInfo = $('#recInfo');
+function renderRec(st, i = {}) {
+  recBtn.classList.toggle('rec', st === 'recording');
+  recBtn.disabled = ['preparing', 'stopping', 'saving'].includes(st);
+  recBtn.textContent = { idle: '⏺ Gravar', error: '⏺ Gravar', saved: '⏺ Gravar', preparing: 'Preparando…', recording: `⏹ Parar gravação · ${fmtDur(i.seconds || 0)}`, stopping: 'Finalizando…', saving: 'Salvando…' }[st] || '⏺ Gravar';
+  recInfo.hidden = ['idle'].includes(st);
+  recInfo.replaceChildren();
+  if (st === 'preparing') recInfo.append('Preparando gravação… (só marcamos "Gravando" quando chegarem dados reais)');
+  else if (st === 'recording') recInfo.append(`Gravando ${fmtDur(i.seconds)} · ${fmtBytes(i.bytes)} — ${i.title}`);
+  else if (st === 'stopping' || st === 'saving') recInfo.append('Salvando e verificando o arquivo…');
+  else if (st === 'error') recInfo.append(el('div', { class: 'msg bad' }, '✖ ' + i.message));
+  else if (st === 'saved') {
+    S.lastRec = i.record;
+    recInfo.append(el('div', { class: 'msg ok' }, `✔ Salvo no app: ${i.name} (${fmtBytes(i.size)}). Ainda não está em Arquivos/Fotos.`),
+      el('div', { class: 'row' }, el('button', { class: 'pill primary', onclick: () => exportRec(i.record) }, 'Salvar/Compartilhar…'), el('button', { class: 'pill', onclick: () => openRecs(i.record.id) }, 'Abrir')));
+  }
+}
+recBtn.addEventListener('click', async () => {
+  if (recorder.state === 'recording') return recorder.stop();
+  if (!player.item) return renderRec('error', { message: 'Toque em um canal ou filme antes de gravar.' });
+  if (!player.started) return renderRec('error', { message: 'Aguarde o vídeo começar a reproduzir.' });
+  recorder.start(titleFor(player.item));
+});
+const titleFor = it => it.title || it.n;
+
+async function exportRec(r) {
+  const type = r.container === 'mp4' ? 'video/mp4' : 'video/webm';
+  const file = new File([r.blob], r.name, { type });
+  try {
+    if (navigator.canShare?.({ files: [file] })) { await navigator.share({ files: [file], title: r.name }); }
+    else { const a = el('a', { href: URL.createObjectURL(file), download: r.name }); document.body.append(a); a.click(); a.remove(); }
+    await store.rec.put({ ...r, exported: true, exportedAt: Date.now() });
+    recInfo.append(el('div', { class: 'msg ok' }, 'Enviado ao menu do iOS. O destino (Arquivos, Fotos, AirDrop…) foi escolhido por você; o app não consegue confirmar qual.'));
+  } catch (e) { if (e.name !== 'AbortError') recInfo.append(el('div', { class: 'msg bad' }, 'Não foi possível exportar: ' + e.message)); }
+}
+
+/* ---------- Reprodução ---------- */
+function ensureAcct() {
+  if (S.xt) return true;
+  openAccount('Digite os dados da assinatura para reproduzir.'); return false;
+}
+async function play(item) {
+  if (!ensureAcct()) return;
+  if (recorder.active) { await recorder.stop(); } // finaliza o trecho antes de trocar
+  $('#stage').hidden = false;
+  $('#nowTitle').textContent = titleFor(item);
+  S.current = item;
+  const ext = item.t === 'live' ? (S.liveExt || 'm3u8') : item.x;
+  video.crossOrigin = ($('#oCors').checked || S.proxy) ? 'anonymous' : null; // captureStream só é útil com mídia 'CORS-same'
+  await player.load(item, S.xt.mediaUrl(item, ext));
+  keepAwake();
+}
+let wl; async function keepAwake() { try { wl = await navigator.wakeLock?.request('screen'); } catch { } }
+async function stopAll() {
+  if (recorder.active) await recorder.stop();
+  player.stop(); setFs(false); $('#stage').hidden = true; try { await wl?.release(); } catch { }
+}
+
+/* Áudio liga/desliga: só o que você ouve. (Se a gravação continua com áudio nesse estado é um teste pendente no iPhone.) */
+$('#btnAudio').addEventListener('click', e => {
+  video.muted = !video.muted;
+  e.currentTarget.textContent = video.muted ? '🔇 Áudio desligado' : '🔊 Áudio ligado';
+  e.currentTarget.setAttribute('aria-pressed', video.muted);
+});
+
+/* ---------- Tela cheia ---------- */
+let hideT;
+function setFs(on) {
+  document.body.classList.toggle('fs', on);
+  $('#btnFs').textContent = on ? '⤡ Voltar' : '⤢ Tela cheia';
+  if (on) { showUi(); } else { clearTimeout(hideT); document.body.classList.remove('hide-ui'); }
+  if (on && $('#oNative').checked && video.webkitEnterFullscreen) { try { video.webkitEnterFullscreen(); } catch { } }
+}
+function showUi() { // só gestos reais do usuário chamam isto
+  document.body.classList.remove('hide-ui'); clearTimeout(hideT);
+  hideT = setTimeout(() => document.body.classList.add('hide-ui'), 5000);
+}
+$('#btnFs').addEventListener('click', e => { e.stopPropagation(); setFs(!document.body.classList.contains('fs')); });
+let lastTap = 0;
+$('#videoWrap').addEventListener('pointerup', e => {
+  if (e.pointerType === 'mouse' && e.button !== 0) return;
+  if (!e.isTrusted) return; // eventos sintéticos não mantêm a barra
+    if (video.paused && player.item && !player.started) video.play().catch(() => { });
+  const now = Date.now();
+  if (now - lastTap < 300) { setFs(!document.body.classList.contains('fs')); lastTap = 0; return; }
+  lastTap = now;
+  if (document.body.classList.contains('fs')) showUi();
+});
+$('#bar').addEventListener('pointerdown', e => { if (e.isTrusted && document.body.classList.contains('fs')) showUi(); });
+video.addEventListener('webkitendfullscreen', () => { if (!video.paused) video.play().catch(() => { }); });
+
+/* ---------- Picture-in-Picture (somente o do sistema) ---------- */
+const pipBtn = $('#btnPip');
+const pipOk = () => (video.webkitSupportsPresentationMode?.('picture-in-picture')) || (document.pictureInPictureEnabled && !video.disablePictureInPicture);
+if (pipOk()) pipBtn.hidden = false;
+pipBtn.addEventListener('click', async () => {
+  try {
+    if (video.webkitPresentationMode === 'picture-in-picture') video.webkitSetPresentationMode('inline');
+    else if (document.pictureInPictureElement) await document.exitPictureInPicture();
+    else if (video.webkitSetPresentationMode && video.webkitSupportsPresentationMode('picture-in-picture')) video.webkitSetPresentationMode('picture-in-picture');
+    else await video.requestPictureInPicture();
+  } catch (e) { status.className = 'err'; status.textContent = 'PiP indisponível: ' + e.message; }
+});
+// Tentativa de PiP automático ao sair do app (o iOS pode exigir gesto; resultado é verificado no aparelho).
+document.addEventListener('visibilitychange', async () => {
+  if (document.visibilityState === 'hidden' && player.playing && !document.pictureInPictureElement && video.webkitPresentationMode !== 'picture-in-picture') {
+    try { if (video.requestPictureInPicture) await video.requestPictureInPicture(); } catch { /* sem gesto: esperado em muitos casos */ }
+  }
+  if (document.visibilityState === 'visible') {
+    if (recorder.state === 'recording' && recorder.mr?.state !== 'recording') recorder.stop();
+    if (player.playing) keepAwake();
+  }
+});
+// Fechar o PiP pelo X (com o app em segundo plano) encerra vídeo e áudio.
+const onPipLeave = () => { if (document.visibilityState === 'hidden') stopAll(); };
+video.addEventListener('leavepictureinpicture', onPipLeave);
+video.addEventListener('webkitpresentationmodechanged', () => {
+  if (video.webkitPresentationMode === 'inline' && document.visibilityState === 'hidden') stopAll();
+});
+
+/* ---------- Lista / busca / abas ---------- */
+const list = $('#list');
+function banner(msg) { const b = $('#banner'); b.hidden = !msg; b.textContent = msg || ''; }
+function renderCats() {
+  const sel = $('#catSel'); sel.replaceChildren(el('option', { value: '' }, 'Todas as categorias'));
+  for (const c of cat.catsFor(S.tab)) sel.append(el('option', { value: c.id }, c.name));
+  sel.value = S.cat; sel.hidden = S.tab === 'fav';
+}
+function runQuery() { S.rows = cat.query(S.tab, S.q, S.cat); S.shown = 0; list.replaceChildren(); list.scrollTop = 0; more(); }
+function emptyState() {
+  const box = el('div', { class: 'empty' }, el('img', { src: 'icons/logo.png', alt: '' }));
+  const add = (h, p, btn) => { box.append(el('h2', {}, h), el('p', {}, p)); if (btn) box.append(btn); };
+  if (!S.acct && !S.xt) add('IPTV Pessoal', 'Seu sinal, do seu jeito.', el('button', { class: 'pill primary', onclick: () => openAccount() }, 'Configurar assinatura'));
+  else if (!cat.meta) add('Catálogo ainda não carregado', 'Baixe o catálogo da sua assinatura.', el('button', { class: 'pill primary', onclick: refresh }, 'Atualizar catálogo'));
+  else if (S.tab === 'fav' && !cat.favs.size) add('Sem favoritos', 'Toque na ★ de um item para favoritar.');
+  else if (!cat.items[S.tab === 'fav' ? 'live' : S.tab].length && S.tab !== 'fav') add('Lista vazia', 'A assinatura não retornou itens nesta aba. (Isso é diferente de "busca sem resultados".)');
+  else add('Nenhum resultado', S.q ? `Nada encontrado para "${S.q}".` : 'Nada nesta categoria.');
+  list.append(box);
+}
+function more() {
+  list.querySelector('.sentinel')?.remove();
+  if (!S.rows.length) { list.replaceChildren(); emptyState(); return; }
+  const frag = document.createDocumentFragment();
+  for (const it of S.rows.slice(S.shown, S.shown + PAGE)) frag.append(row(it));
+  S.shown += PAGE; list.append(frag);
+  if (S.shown < S.rows.length) { const s = el('div', { class: 'sentinel', style: 'height:1px' }); list.append(s); io.observe(s); }
+}
+const io = new IntersectionObserver(es => { if (es.some(e => e.isIntersecting)) more(); }, { root: list, rootMargin: '600px' });
+function row(it) {
+  const fav = el('button', { class: 'fav' + (cat.isFav(it) ? ' on' : ''), 'aria-label': 'Favoritar', 'aria-pressed': cat.isFav(it), onclick: async e => { e.stopPropagation(); const on = await cat.toggleFav(it); fav.classList.toggle('on', on); fav.setAttribute('aria-pressed', on); fav.textContent = on ? '★' : '☆'; if (S.tab === 'fav' && !on) runQuery(); } }, cat.isFav(it) ? '★' : '☆');
+  const logo = el('img', { class: 'logo', loading: 'lazy', alt: '', referrerpolicy: 'no-referrer', src: it.l || '', onerror: e => { e.target.style.visibility = 'hidden'; } });
+  const r = el('div', { class: 'item', role: 'button', tabindex: 0 }, logo, el('div', { class: 'txt' }, el('div', { class: 't' }, it.n), el('div', { class: 'c' }, (it.t === 'series' ? 'Série · ' : it.t === 'vod' ? 'Filme · ' : '') + it.cn)), fav);
+  let lp; r.addEventListener('pointerdown', () => { lp = setTimeout(() => { lp = 'done'; fav.click(); navigator.vibrate?.(20); }, 600); });
+  for (const ev of ['pointerup', 'pointerleave', 'pointercancel']) r.addEventListener(ev, () => { if (lp !== 'done') clearTimeout(lp); });
+  r.addEventListener('click', () => { if (lp === 'done') { lp = null; return; } it.t === 'series' ? openSeries(it) : play(it); });
+  return r;
+}
+let qT; $('#q').addEventListener('input', e => { clearTimeout(qT); qT = setTimeout(() => { S.q = e.target.value; runQuery(); }, 150); });
+$('#catSel').addEventListener('change', e => { S.cat = e.target.value; runQuery(); });
+document.querySelectorAll('#tabs button').forEach(b => b.addEventListener('click', () => {
+  S.tab = b.dataset.tab; S.cat = ''; document.querySelectorAll('#tabs button').forEach(x => x.classList.toggle('on', x === b)); renderCats(); runQuery();
+}));
+
+/* ---------- Séries ---------- */
+const dlgSer = $('#dlgSeries');
+async function openSeries(s) {
+  if (!ensureAcct()) return;
+  $('#serTitle').textContent = s.n; $('#serPlot').textContent = s.p || ''; $('#serEps').replaceChildren(); $('#serSeason').replaceChildren(); $('#serMsg').textContent = 'Carregando episódios…'; $('#serMsg').className = 'msg';
+  dlgSer.showModal();
+  try {
+    const info = await S.xt.seriesInfo(s.i);
+    const eps = info.episodes || {}; const seasons = Array.isArray(eps) ? Object.fromEntries(eps.map((x, i) => [i + 1, x])) : eps;
+    const keys = Object.keys(seasons).sort((a, b) => a - b);
+    if (!keys.length) { $('#serMsg').textContent = 'Esta série não tem episódios disponíveis.'; return; }
+    $('#serMsg').textContent = '';
+    for (const k of keys) $('#serSeason').append(el('option', { value: k }, `Temporada ${k}`));
+    const show = k => {
+      const box = $('#serEps'); box.replaceChildren();
+      for (const e of seasons[k]) {
+        const n = e.episode_num ?? '';
+        const title = `${s.n} - S${String(k).padStart(2, '0')}E${String(n).padStart(2, '0')}`;
+        const it = { t: 'series', i: e.id, x: e.container_extension || 'mp4', n: e.title || title, title };
+        box.append(el('div', { class: 'item', role: 'button', tabindex: 0, onclick: () => { dlgSer.close(); play(it); } },
+          el('div', { class: 'txt' }, el('div', { class: 't' }, `${n}. ${e.title || ''}`), el('div', { class: 'c' }, (e.info?.plot || '').slice(0, 120)))));
+      }
+    };
+    $('#serSeason').onchange = ev => show(ev.target.value); show(keys[0]);
+  } catch (e) { $('#serMsg').className = 'msg bad'; $('#serMsg').textContent = errText(e); }
+}
+$('#closeSeries').onclick = () => dlgSer.close();
+
+/* ---------- Conta ---------- */
+const dlgAcct = $('#dlgAccount'), aMsg = $('#acctMsg');
+const errText = e => e instanceof XtreamError ? e.message : (e.message || 'Erro inesperado.');
+function openAccount(note) {
+  $('#fServer').value = S.acct?.server || ''; $('#fUser').value = S.acct?.user || ''; $('#fPass').value = S.acct?.pass || '';
+  $('#fRemember').checked = !!S.remember; $('#fProxy').value = S.proxy?.url || ''; $('#fProxyTok').value = S.proxy?.token || '';
+  aMsg.className = 'msg'; aMsg.textContent = note || ''; dlgAcct.showModal();
+}
+function buildXt() { S.xt = S.acct ? new Xtream(S.acct, S.proxy) : null; }
+$('#acctSave').onclick = async () => {
+  aMsg.className = 'msg'; aMsg.textContent = 'Verificando…'; $('#acctSave').disabled = true;
+  try {
+    const acct = { server: normalizeServer($('#fServer').value), user: $('#fUser').value.trim(), pass: $('#fPass').value };
+    if (!acct.user || !acct.pass) throw new XtreamError('config', 'Informe usuário e senha.');
+    const proxy = $('#fProxy').value.trim() ? { url: $('#fProxy').value.trim(), token: $('#fProxyTok').value } : null;
+    if (proxy) { try { new URL(proxy.url); } catch { throw new XtreamError('config', 'Endereço do proxy inválido.'); } }
+    const xt = new Xtream(acct, proxy); const info = await xt.authenticate();
+    S.acct = acct; S.proxy = proxy; S.xt = xt; S.remember = $('#fRemember').checked;
+    S.liveExt = info.formats.includes('m3u8') || !info.formats.length ? 'm3u8' : info.formats[0];
+    if (S.remember) { await store.kv.set('acct', acct); } else { await store.kv.del('acct'); }
+    await store.kv.set('proxy', proxy); await store.kv.set('remember', S.remember);
+    aMsg.className = 'msg ok'; aMsg.textContent = '✔ Conectado.' + (info.maxConn ? ` Conexões simultâneas permitidas: ${info.maxConn}.` : '') + ' Atualizando catálogo…';
+    setTimeout(() => { dlgAcct.close(); }, 700); refresh();
+  } catch (e) { aMsg.className = 'msg bad'; aMsg.textContent = '✖ ' + errText(e); }
+  finally { $('#acctSave').disabled = false; }
+};
+$('#acctForget').onclick = async () => {
+  if (!confirm('Remover servidor, usuário e senha deste aparelho? (Catálogo e favoritos permanecem.)')) return;
+  await store.kv.del('acct'); await store.kv.del('proxy'); await store.kv.set('remember', false);
+  await stopAll(); S.acct = null; S.xt = null; S.proxy = null; S.remember = false;
+  aMsg.className = 'msg ok'; aMsg.textContent = 'Dados removidos deste aparelho.';
+};
+
+async function refresh() {
+  if (!ensureAcct() || S.refreshing) return;
+  S.refreshing = true; banner('Atualizando catálogo…');
+  try {
+    const c = await cat.refresh(S.xt, undefined, (k, st) => banner(`Atualizando catálogo… ${{ live: 'TV', vod: 'Filmes', series: 'Séries' }[k]} (${st})`));
+    banner(''); renderCats(); runQuery();
+    $('#settingsMsg').className = 'msg ok'; $('#settingsMsg').textContent = `Catálogo atualizado: ${c.live} canais, ${c.vod} filmes, ${c.series} séries.`;
+  } catch (e) { banner('Falha ao atualizar: ' + errText(e).replace(/\.?$/, '.') + (cat.meta ? ' O catálogo anterior foi mantido.' : '')); }
+  finally { S.refreshing = false; }
+}
+
+/* ---------- Gravações ---------- */
+const dlgRecs = $('#dlgRecs');
+async function openRecs(focusId) {
+  dlgRecs.open || dlgRecs.showModal();
+  const rp = $('#recPlayer'); rp.hidden = true; rp.pause(); rp.removeAttribute('src');
+  const est = await navigator.storage?.estimate?.().catch(() => null);
+  $('#recsSpace').textContent = est ? `Espaço do app no Safari: usado ${fmtBytes(est.usage)} de ~${fmtBytes(est.quota)} (estimativa; o iOS pode apagar dados).` : 'Espaço disponível: não informado pelo navegador.';
+  const all = (await store.rec.all()).filter(r => r.status === 'saved').sort((a, b) => b.at - a.at);
+  const box = $('#recsList'); box.replaceChildren();
+  if (!all.length) box.append(el('p', { class: 'muted' }, 'Nenhuma gravação guardada no app.'));
+  for (const r of all) box.append(el('div', { class: 'rec' },
+    el('div', { class: 'n' }, r.name, el('span', { class: 'badge' }, r.exported ? 'Exportada (compartilhada/baixada)' : 'Só no app')),
+    el('div', { class: 'muted small' }, `${fmtBytes(r.size)}${r.duration ? ' · ' + fmtDur(r.duration) : ''} · ${new Date(r.at).toLocaleString('pt-BR')}${r.recovered ? ' · recuperada' : ''}`),
+    el('div', { class: 'row' },
+      el('button', { class: 'pill', onclick: async () => { if (player.item) { if (recorder.active) { await recorder.stop(); } player.stop(); } rp.src = URL.createObjectURL(r.blob); rp.hidden = false; rp.play().catch(() => { }); } }, 'Abrir'),
+      el('button', { class: 'pill', onclick: () => exportRec(r).then(openRecs) }, 'Salvar/Compartilhar…'),
+      el('button', { class: 'pill danger', onclick: async () => { if (confirm('Excluir ' + r.name + ' do app?')) { await store.rec.del(r.id); openRecs(); } } }, 'Excluir'))));
+  if (focusId) { const r = all.find(x => x.id === focusId); if (r) { rp.src = URL.createObjectURL(r.blob); rp.hidden = false; } }
+}
+$('#closeRecs').onclick = () => { $('#recPlayer').pause(); dlgRecs.close(); };
+
+/* ---------- Ajustes / Sobre ---------- */
+const dlgSet = $('#dlgSettings');
+$('#btnSettings').onclick = () => { $('#settingsMsg').textContent = ''; dlgSet.showModal(); };
+$('#closeSettings').onclick = () => dlgSet.close();
+$('#mAccount').onclick = () => { dlgSet.close(); openAccount(); };
+$('#mRefresh').onclick = () => { dlgSet.close(); refresh(); };
+$('#mReconnect').onclick = () => { dlgSet.close(); if (player.item) play(player.item); else { $('#settingsMsg').textContent = 'Nada em reprodução.'; } };
+$('#mStop').onclick = async () => { await stopAll(); dlgSet.close(); };
+$('#mRecs').onclick = () => { dlgSet.close(); openRecs(); };
+$('#mLast').onclick = async () => {
+  const all = (await store.rec.all()).filter(r => r.status === 'saved').sort((a, b) => b.at - a.at);
+  if (!all.length) { $('#settingsMsg').className = 'msg bad'; $('#settingsMsg').textContent = 'Ainda não há gravações guardadas.'; return; }
+  dlgSet.close(); openRecs(all[0].id);
+};
+$('#oCors').onchange = e => store.kv.set('cors', e.target.checked);
+$('#oNative').onchange = e => store.kv.set('nativeFs', e.target.checked);
+$('#mAbout').onclick = () => { dlgSet.close(); renderAbout(); $('#dlgAbout').showModal(); };
+$('#closeAbout').onclick = () => $('#dlgAbout').close();
+function renderAbout() {
+  const c = capabilities(dev);
+  const v = (b, y = 'Disponível', n = 'Indisponível') => b ? '✔ ' + y : '✖ ' + n;
+  const rows = [
+    ['HLS nativo (.m3u8)', v(video.canPlayType('application/vnd.apple.mpegurl'), 'Sim, neste navegador')],
+    ['PiP do sistema', v(pipOk())],
+    ['Tela cheia nativa do vídeo', v(!!video.webkitEnterFullscreen || document.fullscreenEnabled)],
+    ['Capturar vídeo+áudio do player (captureStream)', v(c.captureStream)],
+    ['MediaRecorder gravando MP4 (H.264/AAC)', v(!!c.mp4, c.mp4 || '')],
+    ['Gravação possível neste aparelho', c.ok ? '✔ Candidata — confirme com o Diagnóstico e o roteiro' : '✖ Não: o botão Gravar vai recusar com explicação'],
+    ['Modo instalado (Tela de Início)', navigator.standalone || matchMedia('(display-mode: standalone)').matches ? 'Sim' : 'Não (aberto no Safari)'],
+    ['Armazenamento persistente', 'Pedido: ' + (S.persisted ? 'concedido' : 'não concedido — o iOS pode limpar dados')],
+  ];
+  $('#aboutBody').replaceChildren(el('h2', {}, `IPTV Pessoal ${VERSION}`), el('p', { class: 'muted' }, 'Seu sinal, do seu jeito. Versão PWA para iPhone (uso pessoal).'),
+    el('table', {}, ...rows.map(r => el('tr', {}, el('th', {}, r[0]), el('td', {}, r[1])))),
+    el('h3', {}, 'Limitações conhecidas'), el('ul', { class: 'small muted' },
+      el('li', {}, 'Credenciais ficam no armazenamento do Safari (sem Keychain). O iOS pode apagá-lo.'),
+      el('li', {}, 'TV ao vivo, filmes e séries exigem internet; só o catálogo e a interface funcionam offline.'),
+      el('li', {}, 'Controles em tela cheia: no modo do app, eles somem após 5 s. Na tela cheia nativa do iOS, os controles são do sistema.'),
+      el('li', {}, 'PiP e gravação em segundo plano dependem do iOS e precisam ser confirmados no aparelho (veja o roteiro de testes).'),
+      el('li', {}, 'Gravar não troca nenhum recurso por gravação de tela, microfone ou segundo stream.'),
+      el('li', {}, 'Arquivos gravados ficam no app até você exportar; o iOS não permite escrita silenciosa em Fotos/Arquivos.')),
+    el('p', {}, el('a', { href: 'diagnostico.html', style: 'color:var(--acc)' }, 'Abrir Diagnóstico de compatibilidade')));
+}
+
+/* ---------- Atualização do app (sem recarregar durante reprodução) ---------- */
+function setupSW() {
+  if (!('serviceWorker' in navigator)) return;
+  navigator.serviceWorker.register('sw.js').then(reg => {
+    const offer = w => { if (!navigator.serviceWorker.controller) return; const b = $('#banner'); b.hidden = false; b.replaceChildren('Nova versão do app disponível. ', el('button', { class: 'pill', onclick: () => { if (player.item || recorder.active) { b.textContent = 'Encerre a reprodução/gravação antes de atualizar.'; return; } w.postMessage('skipWaiting'); } }, 'Atualizar agora')); };
+    if (reg.waiting) offer(reg.waiting);
+    reg.addEventListener('updatefound', () => { const w = reg.installing; w.addEventListener('statechange', () => { if (w.state === 'installed') offer(w); }); });
+  }).catch(() => { });
+  let reloading = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => { if (reloading || player.item || recorder.active) return; reloading = true; location.reload(); });
+}
+
+/* ---------- Início ---------- */
+(async function init() {
+  setupSW();
+  S.remember = !!await store.kv.get('remember'); S.acct = S.remember ? await store.kv.get('acct') : null; S.proxy = await store.kv.get('proxy');
+  $('#oNative').checked = !!await store.kv.get('nativeFs');
+  $('#oCors').checked = !!await store.kv.get('cors');
+  buildXt();
+  S.persisted = await navigator.storage?.persist?.().catch(() => false);
+  await cat.load().catch(() => { });
+  renderCats(); runQuery();
+  const rec = await recoverInterrupted().catch(() => []);
+  if (rec.length) banner('Gravação interrompida recuperada: ' + rec.join(', ') + ' (veja Minhas gravações).');
+  window.__iptv = { S, cat, player, recorder, play, refresh }; // facilita testes
+})();
