@@ -1,6 +1,8 @@
 import { capabilities } from './recorder.js';
 import { verifyRecording } from './mp4check.js';
 import { b64url } from './util.js';
+import { startHls, hasMse } from './engine.js';
+import { SegRecorder } from './segrec.js';
 const $ = s => document.querySelector(s);
 const v = $('#v'), log = t => { $('#log').textContent += t + '\n'; };
 const rows = [];
@@ -8,7 +10,8 @@ const add = (n, ok, d = '') => rows.push(`<tr><td>${n}</td><td class="${ok === n
 const tv = document.createElement('video'), c = capabilities(false), cw = capabilities(true);
 const ua = navigator.userAgent, ios = /iP(hone|ad|od)/.test(ua) ? (ua.match(/OS (\d+[_\d]*)/)?.[1] || '').replace(/_/g, '.') : null;
 add('Sistema', null, `${ua.slice(0, 110)}…<br>iOS (pela UA): ${ios ?? 'não é iOS'}`);
-add('Modo instalado', navigator.standalone === true || matchMedia('(display-mode: standalone)').matches, navigator.standalone ? 'Tela de Início' : 'Aba do Safari');
+const standalone = navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
+add('Modo instalado', standalone, standalone ? 'Tela de Início' : 'Aba do navegador');
 add('Contexto seguro (HTTPS)', isSecureContext);
 add('HLS nativo', !!tv.canPlayType('application/vnd.apple.mpegurl'), tv.canPlayType('application/vnd.apple.mpegurl') || 'não');
 add('H.264 / AAC em MP4', !!tv.canPlayType('video/mp4; codecs="avc1.640028, mp4a.40.2"'));
@@ -22,6 +25,8 @@ add('captureStream no elemento vídeo', c.captureStream);
 add('MediaRecorder', c.mediaRecorder);
 add('MediaRecorder em MP4 H.264/AAC', !!c.mp4, c.mp4 || 'nenhum tipo MP4 aceito');
 add('MediaRecorder em WebM (só informativo)', !!cw.webm, cw.webm || '—');
+add('MediaSource clássico (MSE)', !!globalThis.MediaSource, 'No iPhone costuma ser ✖ antes do iOS 17.1');
+add('ManagedMediaSource (MMS)', !!globalThis.ManagedMediaSource, 'Necessário para hls.js/mpegts.js no iPhone (iOS 17.1+)');
 add('WebCodecs VideoEncoder', typeof VideoEncoder !== 'undefined');
 add('Compartilhar arquivos (Web Share)', !!navigator.canShare?.({ files: [new File(['x'], 'a.mp4', { type: 'video/mp4' })] }));
 add('Wake Lock', !!navigator.wakeLock);
@@ -90,5 +95,38 @@ $('#go2').onclick = async () => {
     t.onloadeddata = () => { w('✔ O Safari consegue reproduzir este canal em HLS (sem CORS exigido).'); t.removeAttribute('src'); t.load(); };
     t.onerror = () => w('✖ O Safari não reproduz este endereço (codec, formato, http ou bloqueio).');
     t.load(); t.play().catch(() => { });
+  }
+};
+
+let previousSample;
+$('#go3').onclick = async () => {
+  const L = $('#log3'); L.textContent = ''; const w = t => L.textContent += t + '\n'; $('#out3').hidden = true;
+  if (!hasMse()) return w('✖ Sem MSE/ManagedMediaSource: o motor interno não funciona neste iOS (precisa 17.1+). Use o VLC como alternativa.');
+  const v3 = $('#v3'); const rec = new SegRecorder(v3, (st, i) => { if (st === 'error') w('✖ ' + i.message); if (st === 'saved') w(`✔ Salvo: ${i.name} ${(i.size / 1024).toFixed(0)} KB${i.note ? ' — ' + i.note : ''}`); });
+  $('#go3').disabled = true;
+  if (previousSample) URL.revokeObjectURL(previousSample);
+  let eng;
+  try {
+  eng = await startHls(v3, 'media/hls/teste.m3u8', { state: s => w('estado: ' + s), error: m => w('✖ ' + m) });
+  w(`motor: hls.js (${globalThis.ManagedMediaSource ? 'ManagedMediaSource' : 'MediaSource'})`);
+  let timeout;
+  try {
+    await Promise.race([v3.play(), new Promise((_, reject) => {
+      timeout = setTimeout(() => reject(new Error('O vídeo de teste não iniciou em 25 segundos.')), 25000);
+    })]);
+  } finally { clearTimeout(timeout); }
+  await new Promise(r => setTimeout(r, 5000)); w(`reproduzindo: ${v3.videoWidth}x${v3.videoHeight}, t=${v3.currentTime.toFixed(1)}s`);
+  if (!(v3.currentTime > 1)) return w('✖ o vídeo não avançou.');
+  await rec.start('Diagnóstico motor interno'); if (rec.state !== 'recording') return;
+  w('⏺ gravando 8 s…'); await new Promise(r => setTimeout(r, 8000));
+  const out = await rec.stop();
+  if (!out) return;
+  w(`duração gravada: ${out.duration.toFixed(2)} s; verificação interna: ${out.check.ok ? 'MP4 válido (vídeo+áudio, H.264/AAC)' : '✖'}. Agora confira o arquivo abaixo.`);
+  previousSample = URL.createObjectURL(out.blob);
+  $('#out3').src = previousSample; $('#out3').hidden = false;
+  } catch (e) { w('✖ ' + e.message); }
+  finally {
+    eng?.destroy(); rec.dispose(); v3.pause(); v3.removeAttribute('src'); v3.load();
+    $('#go3').disabled = false;
   }
 };

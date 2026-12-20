@@ -90,7 +90,7 @@ export class Recorder {
 
 // Recuperação após fechamento forçado: monta o que foi gravado, se for um arquivo válido.
 export async function recoverInterrupted() {
-  const recs = (await store.rec.all()).filter(r => r.status === 'recording' || r.status === 'failed');
+  const recs = (await store.rec.all()).filter(r => !r.seg && (r.status === 'recording' || r.status === 'failed'));
   const done = [];
   for (const r of recs) {
     const parts = await store.chunk.all(r.id);
