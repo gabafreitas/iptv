@@ -5,19 +5,24 @@ import { Catalog } from './catalog.js';
 import { Player } from './player.js';
 import { Recorder, capabilities, recoverInterrupted } from './recorder.js';
 
-export const VERSION = '0.1.0';
+export const VERSION = '0.2.0';
 const PAGE = 100;
 const dev = new URLSearchParams(location.search).has('dev'); // só testes em desktop: aceita WebM
 const S = { tab: 'live', q: '', cat: '', shown: 0, rows: [], acct: null, proxy: null, xt: null, refreshing: false, lastRec: null };
 const cat = new Catalog();
 const video = $('#video');
 const status = $('#status');
+const isIOS = /iPhone|iPod|iPad/.test(navigator.userAgent) ||
+  (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const vlcButton = el('button', { class: 'pill primary', hidden: true }, 'Abrir no VLC');
+$('#bar').prepend(vlcButton);
 
 /* ---------- Mensagens e estado do player ---------- */
 const STATUS = { connecting: 'Conectando…', loading: 'Carregando…', playing: '', reconnecting: 'Reconectando…', stopped: '', 'needs-tap': 'Toque no vídeo para iniciar' };
 const player = new Player(video, (st, msg) => {
   status.className = st === 'error' ? 'err' : '';
-  status.textContent = st === 'error' ? msg : STATUS[st] ?? '';
+  vlcButton.hidden = st !== 'error';
+  status.textContent = st === 'error' ? 'O vídeo não abriu neste navegador. Tente abrir no VLC.' : STATUS[st] ?? '';
   if (st === 'error' && recorder.active) recorder.stop();
 });
 
@@ -64,9 +69,74 @@ function ensureAcct() {
   if (S.xt) return true;
   openAccount('Digite os dados da assinatura para reproduzir.'); return false;
 }
-async function play(item) {
+// A URL autenticada só é construída no gesto de abrir o VLC, nunca na lista.
+const playerChoice = el('select', { 'aria-label': 'Reproduzir em' },
+  el('option', { value: 'ask' }, 'Perguntar ao abrir'),
+  el('option', { value: 'ts' }, 'VLC · MPEG-TS'),
+  el('option', { value: 'm3u8' }, 'VLC · HLS'),
+  el('option', { value: 'web' }, 'Neste navegador'));
+const vlcHelp = () => el('p', { class: 'small muted' },
+  'O VLC recebe o endereço do vídeo com os dados da assinatura. A gravação do IPTV Pessoal só funciona no player interno. ',
+  el('a', { href: 'https://apps.apple.com/br/app/vlc-media-player/id650377962', target: '_blank', rel: 'noopener noreferrer', style: 'color:var(--acc)' }, 'Instalar VLC grátis'));
+$('#mAccount').after(el('div', {}, el('label', {}, 'Reproduzir em', playerChoice), vlcHelp()));
+function rememberPlayer(mode) {
+  playerChoice.value = mode;
+  store.kv.set('playerMode', mode).catch(() => banner('A escolha vale só até fechar o app.'));
+}
+playerChoice.onchange = () => rememberPlayer(playerChoice.value);
+const pickTitle = el('h2', { id: 'pickTitle' });
+const rememberChoice = el('input', { type: 'checkbox' });
+const pick = el('dialog', { 'aria-labelledby': 'pickTitle' });
+const pickButtons = el('div', { class: 'menu' });
+pick.append(pickTitle, pickButtons, el('label', { class: 'chk' }, rememberChoice, 'Lembrar minha escolha'),
+  vlcHelp(), el('button', { class: 'pill', onclick: () => pick.close() }, 'Cancelar'));
+document.body.append(pick);
+function choosePlayer(item) {
+  pickTitle.textContent = titleFor(item);
+  rememberChoice.checked = false;
+  pickButtons.replaceChildren();
+  const option = (label, mode, primary = false) => {
+    pickButtons.append(el('button', { class: primary ? 'primary' : '', onclick: () => {
+      if (rememberChoice.checked) rememberPlayer(mode);
+      pick.close();
+      play(item, mode);
+    } }, label));
+  };
+  option('Abrir no VLC', 'ts', true);
+  if (item.t === 'live') option('Abrir no VLC em HLS', 'm3u8');
+  option('Reproduzir aqui', 'web');
+  pick.showModal();
+}
+function launchVlc(item, mode) {
+  const ext = item.t === 'live' ? mode : item.x || 'mp4';
+  if (!/^[a-z0-9]{1,12}$/i.test(ext) || !/^[\w-]+$/.test(String(item.i ?? ''))) {
+    banner('Endereço de vídeo inválido. Atualize o catálogo.'); return;
+  }
+  // Envia diretamente ao provedor sem expor o token de um eventual proxy ao VLC.
+  const stream = new Xtream(S.acct).mediaUrl(item, ext);
+  const deepLink = 'vlc-x-callback://x-callback-url/stream?url=' + encodeURIComponent(stream);
+  stopAll();
+  const hint = el('div', { class: 'row', style: 'margin:0 14px 8px;font-size:14px' },
+    el('span', { style: 'flex:1;min-width:0;overflow-wrap:anywhere' }, titleFor(item)),
+    el('button', { class: 'pill', onclick: () => choosePlayer(item) }, 'Opções de vídeo'),
+    el('button', { class: 'icon', 'aria-label': 'Dispensar', onclick: () => hint.remove() }, '×'));
+  hint.id = 'vlcHint';
+  $('#tools').before(hint);
+  try { location.assign(deepLink); }
+  catch { choosePlayer(item); }
+}
+vlcButton.onclick = () => { if (player.item) choosePlayer(player.item); };
+async function play(item, mode = playerChoice.value) {
   if (!ensureAcct()) return;
-  if (recorder.active) { await recorder.stop(); } // finaliza o trecho antes de trocar
+  if (mode === 'ask') return choosePlayer(item);
+  if (recorder.active) {
+    await recorder.stop();
+    if (recorder.active) return;
+    // O iOS pode exigir um novo toque após a finalização assíncrona.
+    if (mode !== 'web') return choosePlayer(item);
+  }
+  $('#vlcHint')?.remove();
+  if (mode === 'ts' || mode === 'm3u8') return launchVlc(item, mode);
   $('#stage').hidden = false;
   $('#nowTitle').textContent = titleFor(item);
   S.current = item;
@@ -77,6 +147,7 @@ async function play(item) {
 }
 let wl; async function keepAwake() { try { wl = await navigator.wakeLock?.request('screen'); } catch { } }
 async function stopAll() {
+  $('#vlcHint')?.remove();
   if (recorder.active) await recorder.stop();
   player.stop(); setFs(false); $('#stage').hidden = true; try { await wl?.release(); } catch { }
 }
@@ -285,7 +356,7 @@ $('#btnSettings').onclick = () => { $('#settingsMsg').textContent = ''; dlgSet.s
 $('#closeSettings').onclick = () => dlgSet.close();
 $('#mAccount').onclick = () => { dlgSet.close(); openAccount(); };
 $('#mRefresh').onclick = () => { dlgSet.close(); refresh(); };
-$('#mReconnect').onclick = () => { dlgSet.close(); if (player.item) play(player.item); else { $('#settingsMsg').textContent = 'Nada em reprodução.'; } };
+$('#mReconnect').onclick = () => { if (player.item) { dlgSet.close(); play(player.item); } else { $('#settingsMsg').textContent = 'Selecione um título no catálogo para reproduzir.'; } };
 $('#mStop').onclick = async () => { await stopAll(); dlgSet.close(); };
 $('#mRecs').onclick = () => { dlgSet.close(); openRecs(); };
 $('#mLast').onclick = async () => {
@@ -337,6 +408,8 @@ function setupSW() {
 /* ---------- Início ---------- */
 (async function init() {
   setupSW();
+  const savedMode = await store.kv.get('playerMode');
+  playerChoice.value = ['ask', 'ts', 'm3u8', 'web'].includes(savedMode) ? savedMode : isIOS ? 'ask' : 'web';
   S.remember = !!await store.kv.get('remember'); S.acct = S.remember ? await store.kv.get('acct') : null; S.proxy = await store.kv.get('proxy');
   $('#oNative').checked = !!await store.kv.get('nativeFs');
   $('#oCors').checked = !!await store.kv.get('cors');
@@ -346,5 +419,5 @@ function setupSW() {
   renderCats(); runQuery();
   const rec = await recoverInterrupted().catch(() => []);
   if (rec.length) banner('Gravação interrompida recuperada: ' + rec.join(', ') + ' (veja Minhas gravações).');
-  window.__iptv = { S, cat, player, recorder, play, refresh }; // facilita testes
+  if (dev && ['localhost', '127.0.0.1'].includes(location.hostname)) window.__iptv = { S, cat, player, recorder, play, refresh };
 })();
