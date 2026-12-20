@@ -68,6 +68,7 @@
     <p class="muted small">Se marcado, servidor, usuário e senha ficam guardados no armazenamento do Safari deste aparelho, <b>sem criptografia de cofre</b> (não é Keychain/Keystore) e o iOS pode apagá-los. Se desmarcado, ficam só na memória e serão pedidos de novo ao reabrir.</p>
     <details><summary>Proxy opcional (avançado)</summary>
       <p class="muted small">Só necessário se o servidor não permitir acesso por navegador (CORS) ou usar http://. Veja o guia. Seu proxy vê suas credenciais IPTV em trânsito.</p>
+      <label class="chk"><input id="fProxyApi" type="checkbox"> Usar o proxy também para o catálogo (padrão: só para o vídeo)</label>
       <label>Endereço do proxy<input id="fProxy" inputmode="url" autocapitalize="off" placeholder="https://meu-proxy.exemplo.workers.dev"></label>
       <label>Senha do proxy<input id="fProxyTok" type="password" autocapitalize="off"></label>
     </details>
@@ -90,7 +91,10 @@
     <button id="mRecs">Minhas gravações</button>
     <button id="mLast">Abrir última gravação</button>
     <label class="chk"><input id="oNative" type="checkbox"> Tela cheia nativa do iOS (controles do sistema)</label>
+    <label>Motor de vídeo<select id="oEngine"><option value="auto">Automático (interno: hls.js / mpegts.js)</option><option value="native">Nativo do Safari</option></select></label>
+    <label>Formato ao vivo no app<select id="oLiveFmt"><option value="m3u8">HLS (.m3u8)</option><option value="ts">MPEG-TS contínuo (.ts)</option></select></label>
     <label class="chk"><input id="oCors" type="checkbox"> Pedir mídia com CORS (necessário para gravar; o servidor/proxy precisa permitir)</label>
+    <button id="mTest">Testar gravação sem login (2b)</button>
     <button id="mAbout">Sobre / versão e limitações</button>
   </div>
   <div id="settingsMsg" class="msg"></div>
